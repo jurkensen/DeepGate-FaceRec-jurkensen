@@ -3,7 +3,9 @@
 from collections.abc import Iterator, Sequence
 from typing import Protocol
 
+import torch
 import torchvision.transforms as transforms
+import torchvision.transforms.v2 as v2
 from torch.utils.data import Sampler
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
@@ -38,7 +40,20 @@ def get_train_transforms(
           aligns input pixel distributions with pretrained ``resnet18`` and
           ``mobilenet_v3_small`` backbones.
     """
-    raise NotImplementedError
+    crop_size = 4
+    train_transforms = v2.Compose(
+        [
+            v2.RandomResizedCrop(
+                size=(image_size[0] / crop_size, image_size[1] / crop_size), antialias=True
+            ),
+            v2.RandomHorizontalFlip(p=0.5),
+            v2.ColorJitter(brightness=0.1, contrast=0.1),
+            v2.ToDtype(torch.float32, scale=True),
+            v2.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+        ]
+    )
+
+    return train_transforms
 
 
 def get_eval_transforms(
@@ -56,7 +71,15 @@ def get_eval_transforms(
         - **Determinism:** Random augmentations are omitted so gallery templates and probe
           queries map to reproducible points on the embedding hypersphere.
     """
-    raise NotImplementedError
+    eval_transforms = transforms.Compose(
+        [
+            v2.Resize(size=image_size, antialias=True),
+            v2.ToDtype(torch.float32, scale=True),
+            v2.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+        ]
+    )
+
+    return eval_transforms
 
 
 def build_identity_index_map(dataset: _HasTargets) -> dict[int, list[int]]:
@@ -69,7 +92,11 @@ def build_identity_index_map(dataset: _HasTargets) -> dict[int, list[int]]:
     Returns:
         Dictionary mapping ``identity_id -> list[dataset_index]``.
     """
-    raise NotImplementedError
+    map: dict[int, list[int]] = {}
+    for i, identity_id in enumerate(dataset.targets):
+        map.setdefault(identity_id, []).append(i)
+
+    return map
 
 
 class PKBatchSampler(Sampler[list[int]]):
@@ -111,12 +138,44 @@ class PKBatchSampler(Sampler[list[int]]):
         seed: int | None = None,
     ) -> None:
         """Init the PKBatchSampler."""
-        raise NotImplementedError
+        if p <= 1:
+            raise ValueError("p must be > 1")
+        if k <= 1:
+            raise ValueError("k must be > 1")
+        if len(identity_to_indices) < p:
+            raise ValueError("fewer than p identities available")
+
+        if batches_per_epoch is None:
+            batches_per_epoch = max(1, len(identity_to_indices) // p)
+        if batches_per_epoch <= 0:
+            raise ValueError("batches_per_epoch must be > 0")
+
+        self.generator = torch.manual_seed(seed) if seed else None
+        self.batches_per_epoch = batches_per_epoch
+        self.p = p
+        self.k = k
+        self.identity_to_indices = identity_to_indices
 
     def __len__(self) -> int:
         """Returns the total number of batches in one epoch."""
-        raise NotImplementedError
+        return self.batches_per_epoch
 
     def __iter__(self) -> Iterator[list[int]]:
         """Yields batches of dataset indices of length ``P * K``."""
-        raise NotImplementedError
+        person_ids = list(self.identity_to_indices)
+
+        for _ in range(self.batches_per_epoch):
+            batch: list[int] = []
+            chosen = torch.randperm(len(person_ids), generator=self.generator)[: self.p]
+
+            for id in chosen.tolist():
+                person = self.identity_to_indices[person_ids[id]]
+                n = len(person)
+                if n >= self.k:
+                    picks = torch.randperm(n, generator=self.generator)[: self.k]
+                else:
+                    picks = torch.randint(0, n, (self.k,), generator=self.generator)
+
+                batch.extend(person[i] for i in picks.tolist())
+
+            yield batch

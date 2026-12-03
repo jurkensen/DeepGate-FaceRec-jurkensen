@@ -19,7 +19,10 @@ def compute_pairwise_distances(embeddings: torch.Tensor, squared: bool = True) -
     Raises:
         ValueError: If ``embeddings`` is not a 2-D tensor.
     """
-    raise NotImplementedError
+    if embeddings.ndim != 2:
+        raise ValueError(f"Expected a 2-D tensor, got shape {embeddings.shape}.")
+    distances = torch.cdist(embeddings, embeddings)
+    return distances.square() if squared else distances
 
 
 def get_anchor_positive_and_negative_masks(
@@ -43,7 +46,18 @@ def get_anchor_positive_and_negative_masks(
           diagonal ``(i == j)`` must be masked out of ``pos_mask``; otherwise every anchor
           would trivially pair with itself as an effortless positive.
     """
-    raise NotImplementedError
+    if labels.ndim != 1:
+        raise ValueError(f"labels must be a 1-D tensor, got shape {tuple(labels.shape)}.")
+
+    b = len(labels)
+    pos_mask = torch.zeros([b, b], dtype=torch.bool)
+    neg_mask = torch.zeros([b, b], dtype=torch.bool)
+    for i in range(b):
+        for j in range(b):
+            pos_mask[i, j] = labels[i] == labels[j] and i != j
+            neg_mask[i, j] = labels[i] != labels[j]
+
+    return (pos_mask, neg_mask)
 
 
 def mine_semi_hard_triplets(
@@ -95,4 +109,53 @@ def mine_semi_hard_triplets(
           ``pos_mask`` and ``neg_mask`` are non-empty.
         - Using loops here is acceptable.
     """
-    raise NotImplementedError
+    if margin <= 0:
+        raise ValueError(f"Margin has to be larger than zero, got {margin}.")
+    if fallback not in ("hardest", "none"):
+        raise ValueError(f"Fallback must be 'hardest' or 'none', got {fallback!r}.")
+    if embeddings.ndim != 2 or labels.ndim != 1 or embeddings.shape[0] != labels.shape[0]:
+        raise ValueError(
+            f"Expected embeddings (B, d) and labels (B,), got "
+            f"{embeddings.shape} and {labels.shape}."
+        )
+
+    distances = compute_pairwise_distances(embeddings, True)
+    pos_mask, neg_mask = get_anchor_positive_and_negative_masks(labels)
+
+    b = len(labels)
+
+    anchor_idx: list[int] = []
+    positive_idx: list[int] = []
+    negative_idx: list[int] = []
+
+    for a in range(b):
+        for p in range(b):
+            if not pos_mask[a, p]:
+                continue
+
+            dist_ap = distances[a, p]
+            d = distances[a]
+            semi_hard = neg_mask[a] & (d > dist_ap) & (d < dist_ap + margin)
+
+            if semi_hard.any():
+                mask = semi_hard
+            elif fallback == "hardest" and neg_mask[a].any():
+                mask = neg_mask[a]
+            else:
+                continue
+
+            candidates = mask.nonzero(as_tuple=True)[0]
+            n = int(candidates[distances[a, candidates].argmin()].item())
+
+            anchor_idx.append(a)
+            positive_idx.append(p)
+            negative_idx.append(n)
+
+    def get_embeddings(indices: list[int]) -> torch.Tensor:
+        return embeddings[torch.tensor(indices, dtype=torch.int)]
+
+    return (
+        get_embeddings(anchor_idx),
+        get_embeddings(positive_idx),
+        get_embeddings(negative_idx),
+    )

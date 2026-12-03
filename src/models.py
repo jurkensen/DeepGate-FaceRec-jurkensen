@@ -4,6 +4,13 @@ from typing import Literal
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+from torchvision.models import (
+    MobileNet_V3_Small_Weights,
+    ResNet18_Weights,
+    mobilenet_v3_small,
+    resnet18,
+)
 
 
 class FaceEmbeddingNet(nn.Module):
@@ -44,7 +51,37 @@ class FaceEmbeddingNet(nn.Module):
             pretrained: If True, initializes with ImageNet pre-trained weights.
             freeze_backbone: If True, freezes backbone layers and trains only the head.
         """
-        raise NotImplementedError
+        super().__init__()
+        if backbone == "resnet18":
+            weights = ResNet18_Weights.DEFAULT if pretrained else None
+            self.backbone = resnet18(weights=weights)
+            if freeze_backbone:
+                for param in self.backbone.parameters():
+                    param.requires_grad = False
+
+            # replace the head with trainable layers
+            self.backbone.avgpool = nn.AdaptiveAvgPool2d((1, 1))
+            self.backbone.fc = nn.Linear(self.backbone.fc.in_features, embedding_dim)
+
+        elif backbone == "mobilenet_v3_small":
+            weights = MobileNet_V3_Small_Weights.DEFAULT if pretrained else None
+            self.backbone = mobilenet_v3_small(weights=weights)
+
+            if freeze_backbone:
+                for param in self.backbone.parameters():
+                    param.requires_grad = False
+            self.backbone.avgpool = nn.AdaptiveAvgPool2d(output_size=1)
+            self.backbone.classifier = nn.Sequential(
+                nn.Linear(self.backbone.classifier[0].in_features, 1024),
+                nn.Hardswish(),
+                nn.Dropout(p=0.2, inplace=True),
+                nn.Linear(1024, embedding_dim),
+            )
+        else:
+            raise ValueError(
+                f"Unsupported backbone: {backbone}. \
+                             Choose 'resnet18' or 'mobilenet_v3_small'."
+            )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Extracts and L2-normalizes face embeddings.
@@ -55,4 +92,6 @@ class FaceEmbeddingNet(nn.Module):
         Returns:
             L2-normalized embeddings of shape (B, embedding_dim).
         """
-        raise NotImplementedError
+        x = self.backbone(x)
+        x = F.normalize(x, p=2)
+        return x
